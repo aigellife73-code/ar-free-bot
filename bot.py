@@ -1,4 +1,4 @@
-import asyncio, re, json, os, io, ssl, random, base64, threading, urllib.request, urllib.parse, urllib.error
+import asyncio, re, json, os, ssl, random, base64, threading, urllib.request, urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
@@ -25,7 +25,6 @@ GROQ_VISION_MODELS = [
     "meta-llama/llama-4-maverick-17b-128e-instruct",
 ]
 _discovered_models_cache = []
-_fallback_turn = 0
 
 # Admin ID
 ADMIN_ID = 5773956827
@@ -51,7 +50,6 @@ user_pay_selection = {}
 user_pay_options_map = {}
 last_sync_ts = 0
 last_slot_sent = ""
-group_boot_announced = False
 group_msg_counters = {}
 group_reply_targets = {}
 
@@ -156,19 +154,8 @@ def find_replied_bot_message(update: Update) -> str:
         return (rep.text or rep.caption or "").strip()[:300]
     return ""
 
-def _non_empty_fallback(sender_name: str, prompt_text: str) -> str:
-    global _fallback_turn
-    options = [
-        f"Sun raha hoon {sender_name}, abhi {get_ist_time_str()} baj rahe hain aur dimaag poora chal raha hai. Tu seedha bol na kya chal raha hai, aise ghumata kyun hai?",
-        f"Haan {sender_name}, yaad hai pichli baatein — abhi {get_ist_time_str()} ho rahe hain. Bta aage kya plan hai ya bas aise hi timepass kar raha hai?",
-        f"Chal {sender_name}, faltu ka wait mat kara. Time {get_ist_time_str()} ho chuka hai, jo bolna hai khul kar bol, full mood mein baitha hoon.",
-    ]
-    out = options[_fallback_turn % len(options)]
-    _fallback_turn += 1
-    return out
-
 # ---------------------------------------------------------------
-# GROQ AI + IMAGE READ (NO HTTP ERROR SPAM + MEMORY + IST)
+# PURE LIVE GROQ AI + IMAGE READ (NO CANNED FALLBACK, NO ERROR SPAM)
 # ---------------------------------------------------------------
 def _get_groq_key() -> str:
     key = (os.environ.get("GROQ_API_KEY") or GROQ_API_KEY or "").strip()
@@ -221,7 +208,7 @@ def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 260)
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                "temperature": 0.9,
+                "temperature": 0.95,
                 "max_tokens": max_tokens
             }
             req = urllib.request.Request(
@@ -267,7 +254,7 @@ def _read_image_with_groq_sync(img_bytes: bytes, prompt_hint: str = "", history_
     sys_p = (
         f"Current Indian time: {ist_now_str} (IST). "
         "Tu ek bindass, funny, savage desi Hinglish dost AI hai. "
-        "Photo ko dhyan se dekh aur 3-4 lines ka thoda detail/savage reply de. "
+        "Photo ko dekh kar 3-4 lines ka thoda detail/savage reply de. "
         "AR Wallet ya order matching ka zikar mat kar."
     )
     user_txt = prompt_hint.strip() if prompt_hint.strip() else "Is photo mein kya dikh raha hai? Desi style mein thoda detail se bata."
@@ -334,10 +321,7 @@ async def ask_ai(prompt_text: str, sender_name: str = "Bhai", chat_id: int = 0, 
         parts.append(f"User ne tere is message ka reply kiya hai: \"{replied_bot_msg}\"")
     parts.append(f"Naya message [{sender_name}]: {prompt_text}")
     full_user_prompt = "\n\n".join(parts)
-    res = await loop.run_in_executor(None, _call_groq_sync, _build_ai_system_prompt(), full_user_prompt, 260)
-    if res:
-        return res
-    return _non_empty_fallback(sender_name, prompt_text)
+    return await loop.run_in_executor(None, _call_groq_sync, _build_ai_system_prompt(), full_user_prompt, 260)
 
 async def generate_scheduled_group_message(hour_ist: int, chat_id: int = 0) -> str:
     loop = asyncio.get_running_loop()
@@ -401,11 +385,10 @@ async def photo_ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply = await asyncio.get_running_loop().run_in_executor(
             None, _read_image_with_groq_sync, img_bytes, hint, hist
         )
-        if not reply:
-            reply = _non_empty_fallback(sender_name, cap or "photo")
-        sent = await update.message.reply_text(reply[:1500])
-        save_chat_memory(chat_id, "AI", reply[:1500])
-        remember_bot_message(chat_id, sent.message_id, reply[:1500])
+        if reply:
+            sent = await update.message.reply_text(reply[:1500])
+            save_chat_memory(chat_id, "AI", reply[:1500])
+            remember_bot_message(chat_id, sent.message_id, reply[:1500])
     except Exception:
         pass
 
