@@ -16,9 +16,11 @@ GROQ_API_KEY = os.environ.get(
 
 GROQ_TEXT_MODELS = [
     "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "qwen/qwen3-32b",
+    "gemma2-9b-it",
 ]
 GROQ_VISION_MODELS = [
     "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -157,15 +159,26 @@ def find_replied_bot_message(update: Update) -> str:
 # ---------------------------------------------------------------
 # PURE LIVE GROQ AI + IMAGE READ (NO CANNED FALLBACK, NO ERROR SPAM)
 # ---------------------------------------------------------------
-def _get_groq_key() -> str:
-    key = (os.environ.get("GROQ_API_KEY") or GROQ_API_KEY or "").strip()
-    if key.startswith("Gsk_"):
-        key = "gsk_" + key[4:]
-    return key
+def _get_groq_keys() -> list:
+    raw_items = []
+    for env_k in ("GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            for part in re.split(r"[,\s]+", val):
+                if part.strip():
+                    raw_items.append(part.strip())
+    if GROQ_API_KEY:
+        raw_items.append(GROQ_API_KEY)
 
-def _get_groq_models_list() -> list:
+    cleaned = []
+    for k in raw_items:
+        fixed = "gsk_" + k[4:] if k.startswith("Gsk_") else k
+        if fixed and fixed not in cleaned:
+            cleaned.append(fixed)
+    return cleaned
+
+def _get_groq_models_list(api_key: str) -> list:
     global _discovered_models_cache
-    api_key = _get_groq_key()
     if api_key and not _discovered_models_cache:
         try:
             req = urllib.request.Request(
@@ -192,16 +205,16 @@ def _get_groq_models_list() -> list:
     return ordered
 
 def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280) -> str:
-    api_key = _get_groq_key()
-    if not api_key:
+    keys = _get_groq_keys()
+    if not keys:
         return ""
 
     url = "https://api.groq.com/openai/v1/chat/completions"
     ctx = ssl.create_default_context()
-    models = _get_groq_models_list()
 
-    for mdl in models[:6]:
-        for _ in range(2):
+    for api_key in keys:
+        models = _get_groq_models_list(api_key)
+        for mdl in models[:6]:
             payload = {
                 "model": mdl,
                 "messages": [
@@ -222,7 +235,7 @@ def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280)
                 method="POST"
             )
             try:
-                with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     choices = data.get("choices") or []
                     if choices:
@@ -234,8 +247,8 @@ def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280)
             except urllib.error.HTTPError as e:
                 if e.code == 404 and mdl in _discovered_models_cache:
                     _discovered_models_cache.remove(mdl)
-                    break
-                if e.code == 429:
+                    continue
+                if e.code in (401, 403, 429):
                     break
                 continue
             except Exception:
@@ -244,8 +257,8 @@ def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280)
     return ""
 
 def _read_image_with_groq_sync(img_bytes: bytes, prompt_hint: str = "", history_txt: str = "") -> str:
-    api_key = _get_groq_key()
-    if not api_key or not img_bytes:
+    keys = _get_groq_keys()
+    if not keys or not img_bytes:
         return ""
 
     b64_img = base64.b64encode(img_bytes).decode("utf-8")
@@ -261,40 +274,41 @@ def _read_image_with_groq_sync(img_bytes: bytes, prompt_hint: str = "", history_
     if history_txt:
         user_txt = f"Pichli chat:\n{history_txt}\n\nAbhi photo ke saath: {user_txt}"
 
-    for v_mdl in GROQ_VISION_MODELS:
-        payload = {
-            "model": v_mdl,
-            "messages": [
-                {"role": "system", "content": sys_p},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_txt},
-                        {"type": "image_url", "image_url": {"url": data_url}}
-                    ]
-                }
-            ],
-            "temperature": 0.9,
-            "max_tokens": 240
-        }
-        req = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": "Mozilla/5.0"
-            },
-            method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=25, context=ssl.create_default_context()) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                if txt:
-                    return txt
-        except Exception:
-            continue
+    for api_key in keys:
+        for v_mdl in GROQ_VISION_MODELS:
+            payload = {
+                "model": v_mdl,
+                "messages": [
+                    {"role": "system", "content": sys_p},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_txt},
+                            {"type": "image_url", "image_url": {"url": data_url}}
+                        ]
+                    }
+                ],
+                "temperature": 0.9,
+                "max_tokens": 240
+            }
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "Mozilla/5.0"
+                },
+                method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                continue
 
     return ""
 
