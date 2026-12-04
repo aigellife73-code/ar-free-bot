@@ -198,47 +198,50 @@ def _call_gemini_sync(system_prompt: str, user_prompt: str, max_tokens: int = 28
     models = GEMINI_VISION_MODELS if img_bytes else GEMINI_TEXT_MODELS
 
     for api_key in keys:
-        for mdl in models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={urllib.parse.quote(api_key)}"
-            parts = []
-            if img_bytes:
-                parts.append({
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": base64.b64encode(img_bytes).decode("utf-8")
+        for api_ver in ("v1beta", "v1"):
+            for mdl in models:
+                url = f"https://generativelanguage.googleapis.com/{api_ver}/models/{mdl}:generateContent?key={urllib.parse.quote(api_key)}"
+                parts = []
+                if img_bytes:
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(img_bytes).decode("utf-8")
+                        }
+                    })
+                parts.append({"text": user_prompt})
+                payload = {
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {
+                        "temperature": 0.95,
+                        "maxOutputTokens": max_tokens
                     }
-                })
-            parts.append({"text": user_prompt})
-            payload = {
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.95,
-                    "maxOutputTokens": max_tokens
                 }
-            }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-                method="POST"
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    cands = data.get("candidates") or []
-                    if cands:
-                        c_parts = ((cands[0].get("content") or {}).get("parts") or [])
-                        txt = " ".join((p.get("text") or "").strip() for p in c_parts if p.get("text")).strip()
-                        txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
-                        if txt:
-                            return txt
-            except urllib.error.HTTPError as e:
-                if e.code in (401, 403, 429):
-                    break
-                continue
-            except Exception:
-                continue
+                if api_ver == "v1beta":
+                    payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
+
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                    method="POST"
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        cands = data.get("candidates") or []
+                        if cands:
+                            c_parts = ((cands[0].get("content") or {}).get("parts") or [])
+                            txt = " ".join((p.get("text") or "").strip() for p in c_parts if p.get("text")).strip()
+                            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                            if txt:
+                                return txt
+                except urllib.error.HTTPError as e:
+                    if e.code in (401, 403):
+                        break
+                    continue
+                except Exception:
+                    continue
 
     return ""
 
@@ -269,7 +272,7 @@ def _get_groq_models_list(api_key: str) -> list:
                 headers={"Authorization": f"Bearer {api_key}", "User-Agent": "Mozilla/5.0"},
                 method="GET"
             )
-            with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context()) as resp:
+            with urllib.request.urlopen(req, timeout=8, context=ssl.create_default_context()) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 ids = [m.get("id", "") for m in (data.get("data") or []) if m.get("id")]
                 chat_ids = [
@@ -318,7 +321,7 @@ def _call_groq_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280)
                 method="POST"
             )
             try:
-                with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     choices = data.get("choices") or []
                     if choices:
@@ -385,7 +388,7 @@ def _read_image_with_groq_sync(img_bytes: bytes, prompt_hint: str = "", history_
                 method="POST"
             )
             try:
-                with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()) as resp:
+                with urllib.request.urlopen(req, timeout=15, context=ssl.create_default_context()) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                     if txt:
@@ -504,6 +507,10 @@ async def photo_ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         group_msg_counters[f"{chat_id}_target"] = random.randint(4, 5)
 
     try:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+        except Exception:
+            pass
         photo_obj = update.message.photo[-1]
         tg_file = await context.bot.get_file(photo_obj.file_id)
         img_bytes = bytes(await tg_file.download_as_bytearray())
@@ -537,6 +544,11 @@ async def ai_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     sender_name = update.effective_user.first_name if update.effective_user else "Bhai"
     replied_bot = find_replied_bot_message(update)
     save_chat_memory(chat_id, sender_name, prompt_text)
+
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    except Exception:
+        pass
 
     reply = await ask_ai(prompt_text, sender_name, chat_id=chat_id, replied_bot_msg=replied_bot)
     if reply:
@@ -587,6 +599,11 @@ async def group_ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         group_msg_counters[chat_id] = 0
         group_msg_counters[f"{chat_id}_target"] = random.randint(4, 5)
+
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    except Exception:
+        pass
 
     reply = await ask_ai(clean_prompt, sender_name, chat_id=chat_id, replied_bot_msg=replied_bot)
     if reply:
