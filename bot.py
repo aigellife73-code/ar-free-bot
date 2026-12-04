@@ -9,10 +9,24 @@ from telegram.ext import (
 from playwright.async_api import async_playwright
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8737580198:AAHKDgxu6pn876BeDwxctAj1nFlTPUEYRKg").strip()
+GEMINI_API_KEY = os.environ.get(
+    "GEMINI_API_KEY",
+    "AQ.Ab8RN6IrHQcj1NxmKjln3pBB_V8EM0vTme2co28yYVETm2cuzQ"
+).strip()
 GROQ_API_KEY = os.environ.get(
     "GROQ_API_KEY",
     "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"
 ).strip()
+
+GEMINI_TEXT_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+]
+GEMINI_VISION_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
 
 GROQ_TEXT_MODELS = [
     "llama-3.3-70b-versatile",
@@ -157,8 +171,77 @@ def find_replied_bot_message(update: Update) -> str:
     return ""
 
 # ---------------------------------------------------------------
-# PURE LIVE GROQ AI + IMAGE READ (NO CANNED FALLBACK, NO ERROR SPAM)
+# GEMINI + GROQ AI + IMAGE READ (NO CANNED FALLBACK, NO ERROR SPAM)
 # ---------------------------------------------------------------
+def _get_gemini_keys() -> list:
+    raw_items = []
+    for env_k in ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_2"):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            for part in re.split(r"[,\s]+", val):
+                if part.strip():
+                    raw_items.append(part.strip())
+    if GEMINI_API_KEY:
+        raw_items.append(GEMINI_API_KEY)
+    out = []
+    for k in raw_items:
+        if k and k not in out:
+            out.append(k)
+    return out
+
+def _call_gemini_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280, img_bytes: bytes = None) -> str:
+    keys = _get_gemini_keys()
+    if not keys:
+        return ""
+
+    ctx = ssl.create_default_context()
+    models = GEMINI_VISION_MODELS if img_bytes else GEMINI_TEXT_MODELS
+
+    for api_key in keys:
+        for mdl in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={urllib.parse.quote(api_key)}"
+            parts = []
+            if img_bytes:
+                parts.append({
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": base64.b64encode(img_bytes).decode("utf-8")
+                    }
+                })
+            parts.append({"text": user_prompt})
+            payload = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {
+                    "temperature": 0.95,
+                    "maxOutputTokens": max_tokens
+                }
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    cands = data.get("candidates") or []
+                    if cands:
+                        c_parts = ((cands[0].get("content") or {}).get("parts") or [])
+                        txt = " ".join((p.get("text") or "").strip() for p in c_parts if p.get("text")).strip()
+                        txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                        if txt:
+                            return txt
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 429):
+                    break
+                continue
+            except Exception:
+                continue
+
+    return ""
+
 def _get_groq_keys() -> list:
     raw_items = []
     for env_k in ("GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"):
@@ -312,6 +395,25 @@ def _read_image_with_groq_sync(img_bytes: bytes, prompt_hint: str = "", history_
 
     return ""
 
+def _read_image_sync(img_bytes: bytes, prompt_hint: str = "", history_txt: str = "") -> str:
+    if not img_bytes:
+        return ""
+    ist_now_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+    sys_p = (
+        f"Current Indian time: {ist_now_str} (IST). "
+        "Tu ek bindass, funny, savage desi Hinglish dost AI hai. "
+        "Photo ko dekh kar 3-4 lines ka thoda detail/savage reply de. "
+        "AR Wallet ya order matching ka zikar mat kar."
+    )
+    user_txt = prompt_hint.strip() if prompt_hint.strip() else "Is photo mein kya dikh raha hai? Desi style mein thoda detail se bata."
+    if history_txt:
+        user_txt = f"Pichli chat:\n{history_txt}\n\nAbhi photo ke saath: {user_txt}"
+
+    gem_ans = _call_gemini_sync(sys_p, user_txt, max_tokens=240, img_bytes=img_bytes)
+    if gem_ans:
+        return gem_ans
+    return _read_image_with_groq_sync(img_bytes, prompt_hint=prompt_hint, history_txt=history_txt)
+
 def _build_ai_system_prompt() -> str:
     ist_now_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
     return (
@@ -325,6 +427,12 @@ def _build_ai_system_prompt() -> str:
         "5) Time ki baat aaye toh Indian Time (IST) hi use kar."
     )
 
+def _call_ai_sync(system_prompt: str, user_prompt: str, max_tokens: int = 280) -> str:
+    gem_ans = _call_gemini_sync(system_prompt, user_prompt, max_tokens=max_tokens)
+    if gem_ans:
+        return gem_ans
+    return _call_groq_sync(system_prompt, user_prompt, max_tokens=max_tokens)
+
 async def ask_ai(prompt_text: str, sender_name: str = "Bhai", chat_id: int = 0, replied_bot_msg: str = "") -> str:
     loop = asyncio.get_running_loop()
     hist = get_recent_memory_text(chat_id, limit=25) if chat_id else ""
@@ -335,7 +443,7 @@ async def ask_ai(prompt_text: str, sender_name: str = "Bhai", chat_id: int = 0, 
         parts.append(f"User ne tere is message ka reply kiya hai: \"{replied_bot_msg}\"")
     parts.append(f"Naya message [{sender_name}]: {prompt_text}")
     full_user_prompt = "\n\n".join(parts)
-    return await loop.run_in_executor(None, _call_groq_sync, _build_ai_system_prompt(), full_user_prompt, 280)
+    return await loop.run_in_executor(None, _call_ai_sync, _build_ai_system_prompt(), full_user_prompt, 280)
 
 async def generate_scheduled_group_message(hour_ist: int, chat_id: int = 0, is_3h_ping: bool = False) -> str:
     loop = asyncio.get_running_loop()
@@ -367,7 +475,7 @@ async def generate_scheduled_group_message(hour_ist: int, chat_id: int = 0, is_3
         )
         u_p = f"[{now_ist} | #{seed_var}] Pichle messages se alag ek desi group message likh.\nRecent:\n{hist}"
 
-    return await loop.run_in_executor(None, _call_groq_sync, sys_p, u_p, 240)
+    return await loop.run_in_executor(None, _call_ai_sync, sys_p, u_p, 240)
 
 async def photo_ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.photo:
@@ -404,7 +512,7 @@ async def photo_ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if replied_bot:
             hint = f"(Reply to bot msg: \"{replied_bot}\") {hint}".strip()
         reply = await asyncio.get_running_loop().run_in_executor(
-            None, _read_image_with_groq_sync, img_bytes, hint, hist
+            None, _read_image_sync, img_bytes, hint, hist
         )
         if reply:
             sent = await update.message.reply_text(reply[:1500])
